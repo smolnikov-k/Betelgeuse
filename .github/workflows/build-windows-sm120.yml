@@ -1,0 +1,146 @@
+name: Build Windows SM120 (RTX 5070 Ti)
+
+on:
+  push:
+    branches: [sm120-win-v0.10.0]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-sm120:
+    name: Windows CUDA 13.5 / SM120
+    runs-on: windows-2022
+    env:
+      BETELGEUSE_VERSION: "0.10.0"
+      CCACHE_MAXSIZE: 5G
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install ccache
+        shell: pwsh
+        run: choco install ccache --yes --no-progress
+
+      - name: sccache
+        uses: mozilla-actions/sccache-action@v0.0.4
+
+      - name: Set up MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install CUDA 13.5
+        uses: ./.github/actions/windows-setup-cuda
+        with:
+          cuda_version: "13.5"
+          cuda_arch: x64
+
+      - name: Install Ninja
+        shell: pwsh
+        run: choco install ninja --yes --no-progress
+
+      - name: Configure GGUF CUDA SM120 build
+        shell: pwsh
+        env:
+          CCACHE_DIR: ${{ runner.temp }}\ccache
+        run: >-
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DBETELGEUSE_VERSION="0.10.0"
+          -DLLAMA_BUILD_IS_DEV=OFF
+          -DGGML_CUDA=ON
+          -DGGML_CUDA_FA=ON
+          -DGGML_CUDA_GRAPHS=ON
+          -DGGML_CUDA_ARCHITECTURES=120
+          -DCMAKE_CUDA_ARCHITECTURES=120
+          -DLLAMA_BUILD_INKLING2_ENGINE=OFF
+          -DLLAMA_BUILD_SERVER=ON
+          -DLLAMA_BUILD_TESTS=ON
+          -DLLAMA_BUILD_EXAMPLES=OFF
+          -DLLAMA_BUILD_UI=OFF
+          -DLLAMA_USE_PREBUILT_UI=OFF
+          -DCMAKE_C_COMPILER_LAUNCHER=sccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+          -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
+
+      - name: Build server, CLI, monitor and parser test
+        shell: pwsh
+        env:
+          CCACHE_DIR: ${{ runner.temp }}\ccache
+        run: cmake --build build --config Release --parallel 4 --target bel-server bel-cli bel-monitor test-arg-parser
+
+      - name: Run Windows smoke checks
+        shell: pwsh
+        run: |
+          $Bin = Join-Path $PWD 'build\bin'
+          $CudaBin = Join-Path $env:CUDA_PATH 'bin'
+          $System32 = Join-Path $env:windir 'System32'
+          $env:PATH = "$Bin;$CudaBin;$env:PATH"
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (Test-Path $vswhere) {
+            $vsPath = (& $vswhere -latest -products '*' -property installationPath | Select-Object -First 1).Trim()
+            if ($vsPath) {
+              $roots = Get-ChildItem (Join-Path $vsPath 'VC\Redist\MSVC') -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending
+              foreach ($root in $roots) {
+                $crtDirs = Get-ChildItem (Join-Path $root.FullName 'x64') -Directory -Filter 'Microsoft.VC*.CRT' -ErrorAction SilentlyContinue
+                $dlls = $crtDirs | ForEach-Object { Get-ChildItem $_.FullName -Filter '*.dll' -File -ErrorAction SilentlyContinue }
+                if ($dlls) { $dlls | Copy-Item -Destination $Bin -Force; break }
+              }
+            }
+          }
+          $Dumpbin = (Get-Command dumpbin.exe -ErrorAction Stop).Source
+          $Queue = [Collections.Generic.Queue[string]]::new()
+          Get-ChildItem $Bin -File | Where-Object { $_.Extension -in @('.exe', '.dll') } | ForEach-Object { $Queue.Enqueue($_.FullName) }
+          $Visited = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+          while ($Queue.Count -gt 0) {
+            $Image = $Queue.Dequeue()
+            if (-not $Visited.Add($Image)) { continue }
+            $Output = & $Dumpbin /nologo /DEPENDENTS $Image 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin failed for $Image" }
+            foreach ($Line in $Output) {
+              if ($Line -notmatch '^\s+([A-Za-z0-9_.-]+\.dll)\s*$') { continue }
+              $Name = $Matches[1]
+              if (Test-Path (Join-Path $Bin $Name)) { continue }
+              if ($Name -ieq 'nvcuda.dll') { continue }
+              if ($Name -match '^(api|ext)-ms-win-') { continue }
+              $Source = @((Join-Path $CudaBin $Name), (Join-Path $System32 $Name)) | Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1
+              if (-not $Source) {
+                $Rec = Get-ChildItem $env:CUDA_PATH -Recurse -Filter $Name -File -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($Rec) { $Source = $Rec.FullName }
+              }
+              if (-not $Source) {
+                $PathDir = $env:PATH -split ';' | Where-Object { $_ -and (Test-Path (Join-Path $_ $Name) -PathType Leaf) } | Select-Object -First 1
+                if ($PathDir) { $Source = Join-Path $PathDir $Name }
+              }
+              if (-not $Source) { throw "Unresolved runtime dependency $Name required by $Image" }
+              if ($Source.StartsWith($System32, [StringComparison]::OrdinalIgnoreCase)) { continue }
+              Copy-Item $Source (Join-Path $Bin $Name) -Force
+              $Queue.Enqueue((Join-Path $Bin $Name))
+            }
+          }
+          & (Join-Path $PWD 'scripts\release\stub-nvcuda.ps1') -Bin $Bin
+          $ServerVersion = (& (Join-Path $Bin 'bel-server.exe') --version 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $ServerVersion -notmatch 'version: 0\.10\.0 ') { throw "bel-server failed: $ServerVersion" }
+          $CliVersion = (& (Join-Path $Bin 'bel-cli.exe') --version 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $CliVersion -notmatch 'version: 0\.10\.0 ') { throw "bel-cli failed: $CliVersion" }
+          & (Join-Path $Bin 'bel-monitor.exe') --help
+          if ($LASTEXITCODE -ne 0) { throw "bel-monitor failed" }
+          & (Join-Path $Bin 'test-arg-parser.exe')
+          if ($LASTEXITCODE -ne 0) { throw "test-arg-parser failed" }
+
+      - name: Package archive
+        shell: pwsh
+        run: |
+          & .\scripts\release\package_windows.ps1 -BuildDir build -OutputDir release `
+            -Version "0.10.0" -Commit '${{ github.sha }}' -Backend 'cuda13'
+
+      - name: Upload SM120 Windows package
+        uses: actions/upload-artifact@v4
+        with:
+          name: betelgeuse-v0.10.0-windows-cuda13-sm120
+          path: release/*.zip
+          if-no-files-found: error
+          retention-days: 14

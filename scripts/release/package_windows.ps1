@@ -114,7 +114,7 @@ try {
         os = "windows"
         architecture = "x86_64"
         backend = $Backend
-        supported_gpu_architectures = @("sm_86")
+        supported_gpu_architectures = @("sm_120")
         model_formats = @("GGUF")
         validation = "compile-tested; GitHub-hosted runners have no supported GPU for runtime testing"
     } | ConvertTo-Json -Depth 4
